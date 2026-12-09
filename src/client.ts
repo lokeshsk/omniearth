@@ -21,7 +21,8 @@ import {
   SearchResult,
   SearchResults,
   SearchParams,
-  FilterOptions
+  FilterOptions,
+  resolveAssetKey
 } from "./types.js";
 import { config } from "./config.js";
 import { BaseProvider, DownloadOptions } from "./providers/base.js";
@@ -70,7 +71,7 @@ export class OmniEarth {
     // Non-blocking version update check
     try {
       import("./version_checker.js")
-        .then((m) => m.checkForUpdates("1.6.0", { isCli: false }))
+        .then((m) => m.checkForUpdates("1.7.0", { isCli: false }))
         .catch(() => {});
     } catch {}
   }
@@ -581,6 +582,64 @@ export class OmniEarth {
   ): number | number[] {
     const res = computeSpectralIndex(index, inputs);
     return res.data;
+  }
+
+  public async estimateDownloadSize(
+    results: SearchResult | SearchResult[],
+    assetKey?: string
+  ): Promise<{
+    count: number;
+    totalBytes: number;
+    totalMb: number;
+    unknownCount: number;
+    items: Array<{ id: string; category: string; asset?: string; url?: string; sizeBytes?: number; sizeMb?: number }>;
+  }> {
+    const list = Array.isArray(results) ? results : [results];
+    const items: Array<{ id: string; category: string; asset?: string; url?: string; sizeBytes?: number; sizeMb?: number }> = [];
+    let totalBytes = 0;
+    let unknownCount = 0;
+
+    for (const r of list) {
+      const resolved = assetKey ? resolveAssetKey(r, assetKey) : undefined;
+      const targetAsset = (resolved && r.assets?.[resolved]) || r.assets?.data || Object.values(r.assets || {})[0];
+      const url = targetAsset?.href;
+      let sizeBytes: number | undefined = targetAsset?.size_bytes;
+
+      if (sizeBytes === undefined && url && url.startsWith("http")) {
+        try {
+          const resp = await fetch(url, { method: "HEAD" });
+          const cl = resp.headers.get("content-length");
+          if (cl && /^\d+$/.test(cl)) {
+            sizeBytes = parseInt(cl, 10);
+          }
+        } catch {
+          sizeBytes = undefined;
+        }
+      }
+
+      if (sizeBytes !== undefined) {
+        totalBytes += sizeBytes;
+      } else {
+        unknownCount += 1;
+      }
+
+      items.push({
+        id: r.id,
+        category: r.category,
+        asset: resolved || targetAsset?.key,
+        url,
+        sizeBytes,
+        sizeMb: sizeBytes !== undefined ? Number((sizeBytes / (1024 * 1024)).toFixed(3)) : undefined
+      });
+    }
+
+    return {
+      count: items.length,
+      totalBytes,
+      totalMb: Number((totalBytes / (1024 * 1024)).toFixed(3)),
+      unknownCount,
+      items
+    };
   }
 
   public async getTimeSeries(params: SearchParams): Promise<any[]> {

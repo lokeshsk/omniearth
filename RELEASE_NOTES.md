@@ -1,3 +1,35 @@
+# OmniEarth v1.7.0 Release Notes
+
+**Release Date:** December 9, 2026  
+**DOI:** [10.5281/zenodo.24359617](https://doi.org/10.5281/zenodo.24359617)  
+**PyPI:** [omniearth 1.7.0](https://pypi.org/project/omniearth/)  
+**npm:** [omniearth 1.7.0](https://www.npmjs.com/package/omniearth)  
+
+OmniEarth v1.7.0 transforms OmniEarth from a multi-modal search/download engine into a complete, **domain-agnostic Remote Sensing & Geospatial Processing Toolbox** covering every earth science vertical—from cryosphere, urban mapping, and hydrology to forestry, geology, wildfire, and GeoAI.
+
+---
+
+## Key Highlights in v1.7.0
+
+### 1. Spatial Efficiency (`--clip`, `--mosaic`, `--cog`, `--dry-run`)
+- **Windowed COG Clipping (`clip_raster_to_aoi` / `--clip`)**: Stream only your exact AOI polygon/bbox over HTTP Range requests instead of downloading multi-gigabyte full tiles.
+- **Auto-Tile Mosaicking (`mosaic_rasters` / `--mosaic`)**: Merge multi-tile downloads into one seamless GeoTIFF/COG.
+- **Dry-Run Size Estimator (`estimate_download_size` / `--dry-run`)**: Inspect estimated download sizes in MB across Python, TypeScript, and CLI before downloading.
+
+### 2. Universal Geospatial Processing (`omniearth process`)
+- **Grid Harmonization**: `reproject_raster()` and `align_stack()` align heterogeneous sensors onto a shared CRS and resolution grid.
+- **Cloud & Quality Masking**: `mask_clouds()` decodes Sentinel-2 `SCL` classes and Landsat `QA_PIXEL` bitmasks.
+- **Temporal Composites & Spatial Extraction**: `temporal_composite()`, `zonal_stats()`, `sample_points()`, `calculate_dnbr()`, and dependency-free `preview_raster()` quicklook PNGs.
+
+### 3. Multi-Domain Spectral Index Suite (23 Indices) & GeoTIFF Support
+- Added **kNDVI, RVI, DVI, OSAVI, NDPI, NIRv, GEMI, NDSI, NDBI, AWEI, BAI, clay_ratio, iron_oxide, ferrous** alongside the existing 9 indices across Python, TypeScript, CLI, and `omniearth-mcp`.
+- `omniearth compute` now supports both scalar/JSON math and GeoTIFF scene directories (`--scene-dir`).
+
+### 4. GeoParquet Export
+- Added `SearchResults.export_parquet()` with `.parquet`/`.geoparquet` auto-dispatch in `export()`.
+
+---
+
 # OmniEarth v1.6.0 Release Notes
 
 **Release Date:** November 25, 2026  

@@ -8,10 +8,12 @@ import sys
 import os
 import json
 import argparse
+from pathlib import Path
 from typing import List
 
 import omniearth
 from omniearth.client import OmniEarth
+from omniearth.indices import SUPPORTED_INDICES
 from omniearth.models import Category
 from omniearth.config import config
 
@@ -311,6 +313,18 @@ def cmd_search(args, client: OmniEarth):
                     indices.append(int(part) - 1)
             target_to_download = [results[i] for i in indices if 0 <= i < len(results)]
 
+    if getattr(args, "dry_run", False) is True:
+        dry_targets = target_to_download or list(results)
+        est = client.estimate_download_size(
+            dry_targets,
+            asset_key=getattr(args, "asset", None) if isinstance(getattr(args, "asset", None), str) else None,
+        )
+        print(f"\n[Dry Run] Estimated download size for {est['count']} scene(s): {est['total_mb']:.3f} MB ({est['total_bytes']} bytes)")
+        for item in est["items"]:
+            sz_str = f"{item['size_mb']:.3f} MB" if item["size_mb"] is not None else "Unknown size"
+            print(f"  * {item['id']} [{item['asset']}]: {sz_str}")
+        return
+
     if target_to_download:
         outdir = getattr(args, "outdir", None) or "./omniearth_downloads"
         resume = getattr(args, "no_resume", False) is not True
@@ -500,6 +514,29 @@ def cmd_download(args, client: OmniEarth):
     multipart = getattr(args, "no_multipart", False) is not True
     threads_val = getattr(args, "threads", 4)
     threads = threads_val if isinstance(threads_val, int) and threads_val > 0 else 4
+    clip_flag = getattr(args, "clip", False) is True
+    mosaic_out = getattr(args, "mosaic", None) if isinstance(getattr(args, "mosaic", None), str) else None
+    cog_flag = getattr(args, "cog", False) is True
+
+    if clip_flag:
+        clip_aoi = geojson if geojson is not None else bbox
+        if clip_aoi is None:
+            print("Error: --clip requires --bbox or --geojson.", file=sys.stderr)
+            sys.exit(1)
+        extra_dl_kwargs["clip_aoi"] = clip_aoi
+    if cog_flag:
+        extra_dl_kwargs["cog"] = True
+
+    if getattr(args, "dry_run", False) is True:
+        est = client.estimate_download_size(
+            target_results,
+            asset_key=getattr(args, "asset", None) if isinstance(getattr(args, "asset", None), str) else None,
+        )
+        print(f"\n[Dry Run] Estimated download size for {est['count']} scene(s): {est['total_mb']:.3f} MB ({est['total_bytes']} bytes)")
+        for item in est["items"]:
+            sz_str = f"{item['size_mb']:.3f} MB" if item["size_mb"] is not None else "Unknown size"
+            print(f"  * {item['id']} [{item['asset']}]: {sz_str}")
+        return
 
     width = 75
     print("+" + "-" * (width - 2) + "+")
@@ -575,6 +612,8 @@ def cmd_download(args, client: OmniEarth):
                 else:
                     print(f"\nSuccessfully downloaded: {path}")
         else:
+            if mosaic_out:
+                extra_dl_kwargs["mosaic_path"] = mosaic_out
             print(f"Downloading {len(target_results)} scenes concurrently with {threads} worker thread(s)...")
             paths = client.download_many(
                 target_results,
@@ -585,33 +624,76 @@ def cmd_download(args, client: OmniEarth):
                 multipart=multipart,
                 **extra_dl_kwargs
             )
-            print(f"\nSuccessfully downloaded {len(paths)} scene(s) to: {outdir}")
-            for p in paths:
-                print(f"  * {p}")
+            if isinstance(paths, str):
+                print(f"\nSuccessfully mosaicked {len(target_results)} scene(s) into: {paths}")
+            else:
+                print(f"\nSuccessfully downloaded {len(paths)} scene(s) to: {outdir}")
+                for p in paths:
+                    print(f"  * {p}")
     except Exception as e:
         print(f"\nError: Download failed: {e}", file=sys.stderr)
         sys.exit(1)
 
 
 def cmd_compute(args, client: OmniEarth):
-    """Compute remote sensing radiometric index on inputs."""
+    """Compute remote sensing radiometric index on scalar/array inputs or GeoTIFF rasters."""
     try:
+        l_factor = float(getattr(args, "l_factor", 0.5) or 0.5)
+        cog_flag = getattr(args, "cog", False) is True
+        scale_val = float(getattr(args, "scale", 1.0) or 1.0)
+        scene_dir_raw = getattr(args, "scene_dir", None)
+        scene_dir = scene_dir_raw if isinstance(scene_dir_raw, (str, Path)) else None
+        raw_band_files = {
+            "nir": getattr(args, "nir_file", None),
+            "red": getattr(args, "red_file", None),
+            "green": getattr(args, "green_file", None),
+            "blue": getattr(args, "blue_file", None),
+            "rededge": getattr(args, "rededge_file", None),
+            "swir": getattr(args, "swir_file", None),
+            "swir2": getattr(args, "swir2_file", None),
+        }
+        band_files = {k: v for k, v in raw_band_files.items() if isinstance(v, (str, Path))}
+
+        if scene_dir or band_files:
+            from omniearth.processors import compute_index_from_downloaded
+            outpath = getattr(args, "outpath", None)
+            if scene_dir:
+                out_tif = compute_index_from_downloaded(
+                    scene_dir,
+                    args.index,
+                    output_path=outpath,
+                    l_factor=l_factor,
+                    scale=scale_val,
+                    cog=cog_flag,
+                )
+            else:
+                target_out = outpath or f"{args.index.lower()}_output.tif"
+                out_tif = client.compute_raster_index(
+                    index=args.index,
+                    band_paths=band_files,
+                    output_path=target_out,
+                    l_factor=l_factor,
+                    scale=scale_val,
+                    cog=cog_flag,
+                )
+            print(f"Computed {args.index.upper()} GeoTIFF saved to: {out_tif}")
+            return
+
         def parse_val(v):
             if v is None:
                 return None
             try:
                 return float(v)
             except ValueError:
-                # In case a list or JSON string is passed
                 return json.loads(v)
 
-        nir = parse_val(args.nir)
-        red = parse_val(args.red)
-        green = parse_val(args.green)
-        blue = parse_val(args.blue)
-        rededge = parse_val(args.rededge)
-        swir = parse_val(args.swir)
-        l_factor = float(getattr(args, "l_factor", 0.5) or 0.5)
+        nir = parse_val(getattr(args, "nir", None))
+        red = parse_val(getattr(args, "red", None))
+        green = parse_val(getattr(args, "green", None))
+        blue = parse_val(getattr(args, "blue", None))
+        rededge = parse_val(getattr(args, "rededge", None))
+        swir = parse_val(getattr(args, "swir", None))
+        swir2 = parse_val(getattr(args, "swir2", None))
 
         stats = client.compute_index(
             index=args.index,
@@ -621,6 +703,7 @@ def cmd_compute(args, client: OmniEarth):
             blue=blue,
             rededge=rededge,
             swir=swir,
+            swir2=swir2,
             l_factor=l_factor,
             outpath=args.outpath
         )
@@ -638,6 +721,93 @@ def cmd_compute(args, client: OmniEarth):
         print("+" + "-" * (width - 2) + "+")
     except Exception as e:
         print(f"Error computing index: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_process(args, client: OmniEarth):
+    """Run domain-agnostic geospatial processing tools (clip, mosaic, reproject, align, mask, composite, zonal, sample, preview)."""
+    from omniearth.processors import calculate_dnbr
+
+    op = args.op
+    cog_flag = getattr(args, "cog", False) is True
+    try:
+        if op == "clip":
+            aoi = args.geojson or ([float(x) for x in args.bbox] if args.bbox else None)
+            if not args.input or not aoi or not args.outpath:
+                raise ValueError("clip requires --input, --outpath, and --bbox or --geojson")
+            out = client.clip_raster(args.input[0], aoi, args.outpath, cog=cog_flag)
+            print(f"Clipped raster saved to: {out}")
+        elif op == "mosaic":
+            if not args.input or not args.outpath:
+                raise ValueError("mosaic requires --input paths and --outpath")
+            out = client.mosaic_rasters(args.input, args.outpath, cog=cog_flag)
+            print(f"Mosaic raster saved to: {out}")
+        elif op == "reproject":
+            if not args.input or not args.outpath:
+                raise ValueError("reproject requires --input and --outpath")
+            out = client.reproject_raster(
+                args.input[0],
+                args.outpath,
+                dst_crs=args.crs or "EPSG:4326",
+                resolution=args.resolution,
+                resampling=args.resampling or "bilinear",
+                cog=cog_flag,
+            )
+            print(f"Reprojected raster saved to: {out}")
+        elif op == "align":
+            if not args.input or not args.outpath:
+                raise ValueError("align requires --input paths and --outpath")
+            out = client.align_stack(
+                args.input,
+                args.outpath,
+                reference_path=args.reference,
+                resampling=args.resampling or "bilinear",
+                cog=cog_flag,
+            )
+            print(f"Aligned stack saved to: {out}")
+        elif op == "mask-clouds":
+            if not args.input or not args.mask or not args.outpath:
+                raise ValueError("mask-clouds requires --input, --mask, and --outpath")
+            res = client.mask_clouds(
+                args.input[0],
+                args.mask,
+                args.outpath,
+                sensor=args.sensor or "s2_scl",
+                cog=cog_flag,
+            )
+            print(f"Masked raster saved to: {res['output_path']} (valid: {res['valid_pixel_pct']}%)")
+        elif op == "composite":
+            if not args.input or not args.outpath:
+                raise ValueError("composite requires --input paths and --outpath")
+            out = client.temporal_composite(args.input, args.outpath, cog=cog_flag)
+            print(f"Temporal median composite saved to: {out}")
+        elif op == "dnbr":
+            if not args.input or len(args.input) < 2 or not args.outpath:
+                raise ValueError("dnbr requires two --input NBR rasters (pre, post) and --outpath")
+            out = calculate_dnbr(args.input[0], args.input[1], args.outpath, cog=cog_flag)
+            print(f"dNBR burn severity raster saved to: {out}")
+        elif op == "zonal-stats":
+            aoi = args.geojson or ([float(x) for x in args.bbox] if args.bbox else None)
+            if not args.input or not aoi:
+                raise ValueError("zonal-stats requires --input and --bbox or --geojson")
+            stats = client.zonal_stats(args.input[0], aoi, band=args.band or 1)
+            print(json.dumps(stats, indent=2))
+        elif op == "sample":
+            if not args.input or not args.points:
+                raise ValueError("sample requires --input raster and --points 'lon,lat;...'")
+            pts = []
+            for pair in args.points.split(";"):
+                lon_s, lat_s = pair.split(",")
+                pts.append((float(lon_s.strip()), float(lat_s.strip())))
+            recs = client.sample_points(args.input[0], pts, band=args.band or 1)
+            print(json.dumps(recs, indent=2))
+        elif op == "preview":
+            if not args.input or not args.outpath:
+                raise ValueError("preview requires --input and --outpath (.png)")
+            out = client.preview_raster(args.input[0], args.outpath, max_size=args.max_size or 512)
+            print(f"Quicklook PNG saved to: {out}")
+    except Exception as e:
+        print(f"Error processing raster: {e}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -722,12 +892,13 @@ def main():
     search_p.add_argument("--outdir", "-o", type=str, default="./omniearth_downloads", help="Output directory for downloads (default: ./omniearth_downloads)")
     search_p.add_argument("--threads", "-t", type=int, default=4, help="Number of parallel worker threads (default: 4)")
     search_p.add_argument("--asset", type=str, help="Specific asset key to download (e.g. visual, dem, map, etc.)")
-    search_p.add_argument("--export", type=str, help="Export search results to .geojson or .csv file")
+    search_p.add_argument("--export", type=str, help="Export search results to .geojson, .csv, or .parquet file")
     search_p.add_argument("--provider", type=str, help="Data provider (e.g. cdse, aws, dlr_enmap)")
     search_p.add_argument("--format", type=str, help="Product format (safe, raw, cog)")
     search_p.add_argument("--bands", type=str, help="Band preset or comma-separated bands (e.g. rgb, ndvi, B04,B03,B02)")
     search_p.add_argument("--verify-checksum", action="store_true", help="Validate cryptographic hash (MD5/SHA-256) of downloaded data")
     search_p.add_argument("--composite", type=str, choices=["rgb", "false-color", "swir"], help="Automatically generate 3-band composite GeoTIFF")
+    search_p.add_argument("--dry-run", action="store_true", help="Estimate download size in MB without downloading files")
     search_p.add_argument("--no-resume", action="store_true", help="Disable byte-range download resumption")
     search_p.add_argument("--no-multipart", action="store_true", help="Disable parallel chunked multipart downloading")
     search_p.add_argument("--json", action="store_true", help="Output raw JSON format")
@@ -744,6 +915,10 @@ def main():
     dl_p.add_argument("--bands", type=str, help="Band preset or comma-separated bands (e.g. rgb, ndvi, 10m, 20m, vh, vv, dual)")
     dl_p.add_argument("--verify-checksum", action="store_true", help="Validate cryptographic hash (MD5/SHA-256) of downloaded data")
     dl_p.add_argument("--composite", type=str, choices=["rgb", "false-color", "swir"], help="Automatically generate 3-band composite GeoTIFF")
+    dl_p.add_argument("--clip", action="store_true", help="Stream and clip COG raster to --bbox or --geojson AOI")
+    dl_p.add_argument("--mosaic", type=str, help="Merge multi-scene downloads into a single mosaic GeoTIFF path")
+    dl_p.add_argument("--cog", action="store_true", help="Write Cloud-Optimized GeoTIFF overviews on outputs")
+    dl_p.add_argument("--dry-run", action="store_true", help="Estimate download size in MB without downloading files")
     dl_p.add_argument("--level", type=str, choices=["sr", "toa"], default="sr", help="Processing level for optical: 'sr' (Surface Reflectance / BOA L2A) or 'toa' (Top of Atmosphere L1C)")
     dl_p.add_argument("--outdir", "-o", type=str, default="./omniearth_downloads", help="Output directory")
     dl_p.add_argument("--start", type=str, help="Start date filter if using bbox")
@@ -762,16 +937,45 @@ def main():
     dl_p.add_argument("--no-multipart", action="store_true", help="Disable parallel chunked multipart downloading")
 
     # Compute command
-    comp_p = subparsers.add_parser("compute", help="Compute remote sensing indices (NDVI, NDWI, NDRE, EVI, NBR, SAVI, MSAVI, BSI, MNDWI)")
-    comp_p.add_argument("--index", required=True, choices=["ndvi", "ndwi", "ndre", "evi", "nbr", "savi", "msavi", "bsi", "mndwi"], help="Index to compute")
-    comp_p.add_argument("--nir", required=True, help="NIR value or JSON array")
+    comp_p = subparsers.add_parser("compute", help="Compute multi-domain remote sensing indices on scalars, arrays, or GeoTIFF scenes")
+    comp_p.add_argument("--index", required=True, choices=SUPPORTED_INDICES, help="Index to compute")
+    comp_p.add_argument("--nir", help="NIR value or JSON array")
     comp_p.add_argument("--red", help="Red value or JSON array")
     comp_p.add_argument("--green", help="Green value or JSON array")
     comp_p.add_argument("--blue", help="Blue value or JSON array")
     comp_p.add_argument("--rededge", help="RedEdge value or JSON array")
-    comp_p.add_argument("--swir", help="SWIR value or JSON array")
+    comp_p.add_argument("--swir", help="SWIR1 value or JSON array")
+    comp_p.add_argument("--swir2", help="SWIR2 value or JSON array")
+    comp_p.add_argument("--scene-dir", help="Auto-discover band GeoTIFFs inside a downloaded scene folder")
+    comp_p.add_argument("--nir-file", help="Path to NIR GeoTIFF")
+    comp_p.add_argument("--red-file", help="Path to Red GeoTIFF")
+    comp_p.add_argument("--green-file", help="Path to Green GeoTIFF")
+    comp_p.add_argument("--blue-file", help="Path to Blue GeoTIFF")
+    comp_p.add_argument("--rededge-file", help="Path to RedEdge GeoTIFF")
+    comp_p.add_argument("--swir-file", help="Path to SWIR1 GeoTIFF")
+    comp_p.add_argument("--swir2-file", help="Path to SWIR2 GeoTIFF")
+    comp_p.add_argument("--scale", type=float, default=1.0, help="Scale multiplier for raster bands (default: 1.0)")
+    comp_p.add_argument("--cog", action="store_true", help="Write Cloud-Optimized GeoTIFF overviews")
     comp_p.add_argument("--l-factor", type=float, default=0.5, help="Soil adjustment factor L for SAVI (default: 0.5)")
-    comp_p.add_argument("--outpath", help="Path to save output (.npy or .json)")
+    comp_p.add_argument("--outpath", help="Path to save output (.tif, .json)")
+
+    # Process command
+    proc_p = subparsers.add_parser("process", help="Domain-agnostic geospatial processing (clip, mosaic, reproject, align, mask-clouds, composite, dnbr, zonal-stats, sample, preview)")
+    proc_p.add_argument("--op", required=True, choices=["clip", "mosaic", "reproject", "align", "mask-clouds", "composite", "dnbr", "zonal-stats", "sample", "preview"], help="Processing operation")
+    proc_p.add_argument("--input", "-i", nargs="+", help="Input raster path(s) or remote COG URL")
+    proc_p.add_argument("--outpath", "-o", help="Output file path (.tif or .png)")
+    proc_p.add_argument("--bbox", nargs="+", type=float, help="Bounding box: min_lon min_lat max_lon max_lat")
+    proc_p.add_argument("--geojson", type=str, help="GeoJSON file path or inline string")
+    proc_p.add_argument("--crs", type=str, help="Target CRS (e.g. EPSG:4326, EPSG:32644)")
+    proc_p.add_argument("--resolution", type=float, help="Target resolution in destination CRS units")
+    proc_p.add_argument("--resampling", type=str, default="bilinear", help="Resampling method (nearest, bilinear, cubic, average)")
+    proc_p.add_argument("--reference", type=str, help="Reference raster path for align")
+    proc_p.add_argument("--mask", type=str, help="Quality mask raster path (Sentinel-2 SCL or Landsat QA_PIXEL)")
+    proc_p.add_argument("--sensor", type=str, default="s2_scl", choices=["s2_scl", "landsat_qa"], help="Quality mask sensor encoding")
+    proc_p.add_argument("--band", type=int, default=1, help="1-based raster band index (default: 1)")
+    proc_p.add_argument("--points", type=str, help="Semicolon-separated WGS84 points: 'lon,lat;lon,lat'")
+    proc_p.add_argument("--max-size", type=int, default=512, help="Maximum PNG preview dimension in pixels")
+    proc_p.add_argument("--cog", action="store_true", help="Write Cloud-Optimized GeoTIFF overviews")
 
     # Timeseries command
     ts_p = subparsers.add_parser("timeseries", help="Extract chronological observations time series")
@@ -822,6 +1026,8 @@ def main():
         cmd_download(args, client)
     elif args.command == "compute":
         cmd_compute(args, client)
+    elif args.command == "process":
+        cmd_process(args, client)
     elif args.command == "timeseries":
         cmd_timeseries(args, client)
 

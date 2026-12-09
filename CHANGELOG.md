@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-09
+
+### Added
+- **Spatial Efficiency & COG Streaming**:
+  - Added windowed HTTP Range AOI clipping (`clip_raster_to_aoi` / `download --clip`), multi-tile mosaicking (`mosaic_rasters` / `--mosaic`), Cloud-Optimized GeoTIFF overviews (`--cog`), and `--dry-run` download size estimation (`estimate_download_size` / `estimateDownloadSize`).
+- **Universal Geospatial Processing Engine (`omniearth process` & `omniearth.processors`)**:
+  - CRS reprojection and resampling (`reproject_and_resample`), multi-modal grid stack alignment (`align_stack`), Sentinel-2 `SCL` / Landsat `QA_PIXEL` quality masking (`apply_quality_mask`), cloud-free temporal median compositing (`temporal_median_composite`), `compute_zonal_stats`, `sample_raster_points`, and zero-dependency PNG quicklook previews (`create_quicklook_png`).
+- **Multi-Domain Spectral Index Library (23 Indices across All RS Domains)**:
+  - Expanded `omniearth/indices.py`, `src/indices.ts`, `compute`, and `omniearth_compute_index` (MCP) to support **23 indices** (`ndvi`, `kndvi`, `rvi`, `dvi`, `evi`, `savi`, `msavi`, `osavi`, `ndre`, `ndpi`, `nirv`, `gemi`, `ndwi`, `mndwi`, `awei`, `ndsi`, `ndbi`, `bsi`, `nbr`, `bai`, `clay_ratio`, `iron_oxide`, `ferrous`) plus direct GeoTIFF scene computation (`compute --scene-dir`, `calculate_index_raster`, `calculate_dnbr`).
+- **Cloud-Native Tabular Export**:
+  - Added `SearchResults.export_parquet()` (`.parquet` / `.geoparquet` auto-dispatch in `export()`).
+
 ## [1.6.0] - 2026-11-25
 
 ### Added
@@ -137,7 +149,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Optical multispectral imagery (Sentinel-2 L2A/L1C and Landsat-8/9) via AWS Earth Search STAC.
   - Zero-config public cloud-optimized GeoTIFF streaming.
 
-[Unreleased]: https://github.com/lokeshsk/omniearth/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/lokeshsk/omniearth/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/lokeshsk/omniearth/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/lokeshsk/omniearth/compare/v1.5.3...v1.6.0
 [1.5.3]: https://github.com/lokeshsk/omniearth/compare/v1.5.2...v1.5.3
 [1.5.2]: https://github.com/lokeshsk/omniearth/compare/v1.5.1...v1.5.2

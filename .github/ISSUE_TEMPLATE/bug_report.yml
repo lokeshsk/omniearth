@@ -33,6 +33,6 @@ body:
     id: version
     attributes:
       label: OmniEarth Version & OS
-      placeholder: e.g., omniearth 1.6.0 on Ubuntu 24.04 / Python 3.11
+      placeholder: e.g., omniearth 1.7.0 on Ubuntu 24.04 / Python 3.11
     validations:
       required: true
