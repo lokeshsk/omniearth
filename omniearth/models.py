@@ -690,11 +690,27 @@ class SearchResults(list):
                 })
         return str(p.resolve())
 
-    def export(self, output_path: Union[str, Path]) -> str:
-        """Automatically export to .geojson or .csv based on filename extension."""
+    def export_parquet(self, output_path: Union[str, Path]) -> str:
+        """Export search results and footprints to an Apache GeoParquet file (.parquet)."""
         p = Path(output_path)
-        if p.suffix.lower() == ".csv":
+        p.parent.mkdir(parents=True, exist_ok=True)
+        gdf = self.to_geodataframe()
+        try:
+            gdf.to_parquet(p)
+        except ImportError as exc:
+            raise ImportError(
+                "export_parquet() requires 'pyarrow'. Install with: pip install pyarrow"
+            ) from exc
+        return str(p.resolve())
+
+    def export(self, output_path: Union[str, Path]) -> str:
+        """Automatically export to .geojson, .csv, or .parquet based on filename extension."""
+        p = Path(output_path)
+        suffix = p.suffix.lower()
+        if suffix == ".csv":
             return self.export_csv(p)
+        if suffix in (".parquet", ".geoparquet"):
+            return self.export_parquet(p)
         return self.export_geojson(p)
 
 

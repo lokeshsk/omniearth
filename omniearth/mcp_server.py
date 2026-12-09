@@ -107,7 +107,11 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "omniearth_compute_index",
-        "description": "Compute remote sensing spectral indices (ndvi, ndwi, ndre, evi, nbr, savi, msavi, bsi, mndwi).",
+        "description": (
+            "Compute remote sensing spectral indices across vegetation, water, urban, snow, fire, and geology "
+            "(ndvi, kndvi, rvi, dvi, evi, savi, msavi, osavi, ndre, ndpi, nirv, gemi, ndwi, mndwi, awei, ndsi, "
+            "ndbi, bsi, nbr, bai, clay_ratio, iron_oxide, ferrous)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -117,10 +121,11 @@ TOOLS: List[Dict[str, Any]] = [
                 "green": {"description": "Green band value or numeric list."},
                 "blue": {"description": "Blue band value or numeric list."},
                 "rededge": {"description": "RedEdge band value or numeric list."},
-                "swir": {"description": "SWIR band value or numeric list."},
+                "swir": {"description": "SWIR1 band value or numeric list."},
+                "swir2": {"description": "SWIR2 band value or numeric list."},
                 "l_factor": {"type": "number", "default": 0.5, "description": "SAVI soil factor L (default: 0.5)."},
             },
-            "required": ["index", "nir"],
+            "required": ["index"],
         },
     },
 ]
@@ -188,13 +193,14 @@ class OmniEarthMCPServer:
             }
         elif name == "omniearth_compute_index":
             payload = self.client.compute_index(
-                index_name=arguments["index"],
-                nir=arguments["nir"],
+                index=arguments["index"],
+                nir=arguments.get("nir"),
                 red=arguments.get("red"),
                 green=arguments.get("green"),
                 blue=arguments.get("blue"),
                 rededge=arguments.get("rededge"),
                 swir=arguments.get("swir"),
+                swir2=arguments.get("swir2"),
                 l_factor=float(arguments.get("l_factor", 0.5)),
             )
         else:

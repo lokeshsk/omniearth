@@ -1149,3 +1149,54 @@ test("SearchResults toGeoJSON returns FeatureCollection in memory", () => {
   assert.equal(fc.features[0].geometry.type, "Polygon");
 });
 
+test("Multi-domain spectral indices and estimateDownloadSize parity", async () => {
+  const client = new OmniEarth();
+  const n = 0.6, r = 0.2, g = 0.3, b = 0.1, s = 0.25, s2 = 0.125;
+
+  const ndvi = (n - r) / (n + r);
+  assert.ok(Math.abs((client.computeIndex("kndvi", { nir: n, red: r }) as number) - Math.tanh(ndvi * ndvi)) < 1e-5);
+  assert.ok(Math.abs((client.computeIndex("rvi", { nir: n, red: r }) as number) - (n / r)) < 1e-5);
+  assert.ok(Math.abs((client.computeIndex("dvi", { nir: n, red: r }) as number) - (n - r)) < 1e-5);
+  assert.ok(Math.abs((client.computeIndex("osavi", { nir: n, red: r }) as number) - ((n - r) / (n + r + 0.16))) < 1e-5);
+  assert.ok(Math.abs((client.computeIndex("nirv", { nir: n, red: r }) as number) - (n * ndvi)) < 1e-5);
+  assert.ok(Math.abs((client.computeIndex("ndsi", { green: g, swir: s }) as number) - ((g - s) / (g + s))) < 1e-5);
+  assert.ok(Math.abs((client.computeIndex("ndbi", { nir: n, swir: s }) as number) - ((s - n) / (s + n))) < 1e-5);
+  assert.ok(Math.abs((client.computeIndex("awei", { green: g, nir: n, swir: s }) as number) - (4 * (g - s) - (0.25 * n + 2.75 * s))) < 1e-5);
+  assert.ok(Math.abs((client.computeIndex("clay_ratio", { swir: s, swir2: s2 }) as number) - (s / s2)) < 1e-5);
+  assert.ok(Math.abs((client.computeIndex("iron_oxide", { red: r, blue: b }) as number) - (r / b)) < 1e-5);
+  assert.ok(Math.abs((client.computeIndex("ferrous", { nir: n, swir: s }) as number) - (s / n)) < 1e-5);
+  assert.equal(typeof client.computeIndex("ndpi", { nir: n, red: r, swir: s }), "number");
+  assert.equal(typeof client.computeIndex("gemi", { nir: n, red: r }), "number");
+  assert.equal(typeof client.computeIndex("bai", { nir: n, red: r }), "number");
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string) => {
+    if (String(url).includes("ok.tif")) {
+      return { ok: true, headers: new Headers({ "content-length": "4096" }) } as any;
+    }
+    throw new Error("head error");
+  }) as any;
+
+  try {
+    const est = await client.estimateDownloadSize([
+      {
+        id: "r1", collection: "c", category: Category.OPTICAL, provider: "aws",
+        assets: { visual: { key: "visual", href: "https://example.com/1.tif", size_bytes: 2048 } }
+      },
+      {
+        id: "r2", collection: "c", category: Category.OPTICAL, provider: "aws",
+        assets: { visual: { key: "visual", href: "https://example.com/ok.tif" } }
+      },
+      {
+        id: "r3", collection: "c", category: Category.OPTICAL, provider: "aws",
+        assets: { visual: { key: "visual", href: "https://example.com/err.tif" } }
+      }
+    ], "visual");
+    assert.equal(est.count, 3);
+    assert.equal(est.totalBytes, 6144);
+    assert.equal(est.unknownCount, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

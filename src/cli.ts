@@ -2,6 +2,7 @@ import { Command } from "commander";
 import { OmniEarth } from "./client.js";
 import { Category, resolveAssetKey } from "./types.js";
 import { config } from "./config.js";
+import { SUPPORTED_INDICES } from "./indices.js";
 import { whatsNew, checkForUpdates } from "./version_checker.js";
 
 const ASCII_BANNER = `  ___  __  __ _   _ ___ _____    _    ____ _____ _   _ 
@@ -15,7 +16,7 @@ const program = new Command();
 program
   .name("omniearth")
   .description("OmniEarth: Universal Multi-Modal Open Earth Observation & Environmental Data Engine")
-  .version("1.6.0")
+  .version("1.7.0")
   .addHelpText("before", `\n${ASCII_BANNER}\n`);
 
 program
@@ -105,7 +106,7 @@ program
     console.log(ASCII_BANNER);
     const width = 75;
     console.log("+" + "-".repeat(width - 2) + "+");
-    console.log("| OmniEarth Engine v1.6.0 (Node.js SDK) Diagnostic Dashboard".padEnd(width - 1) + "|");
+    console.log("| OmniEarth Engine v1.7.0 (Node.js SDK) Diagnostic Dashboard".padEnd(width - 1) + "|");
     console.log("| Author: Lokesh Kumar (lokesh.skshukla@gmail.com)".padEnd(width - 1) + "|");
     console.log("| Homepage: https://lokeshsk.github.io/omniearth/".padEnd(width - 1) + "|");
     console.log("+" + "-".repeat(width - 2) + "+");
@@ -510,14 +511,15 @@ program
 
 program
   .command("compute")
-  .description("Compute remote sensing radiometric index on inputs (NDVI, NDWI, NDRE, EVI, NBR, SAVI, MSAVI, BSI, MNDWI)")
-  .requiredOption("--index <index>", "Index to compute: ndvi, ndwi, ndre, evi, nbr, savi, msavi, bsi, mndwi")
-  .requiredOption("--nir <nir>", "NIR value or JSON array")
+  .description("Compute multi-domain remote sensing indices")
+  .requiredOption("--index <index>", `Index to compute: ${SUPPORTED_INDICES.join(", ")}`)
+  .option("--nir <nir>", "NIR value or JSON array")
   .option("--red <red>", "Red value or JSON array")
   .option("--green <green>", "Green value or JSON array")
   .option("--blue <blue>", "Blue value or JSON array")
   .option("--rededge <rededge>", "RedEdge value or JSON array")
-  .option("--swir <swir>", "SWIR value or JSON array")
+  .option("--swir <swir>", "SWIR1 value or JSON array")
+  .option("--swir2 <swir2>", "SWIR2 value or JSON array")
   .option("--l-factor <factor>", "Soil adjustment factor L for SAVI (default: 0.5)", "0.5")
   .action((opts) => {
     const client = new OmniEarth();
@@ -537,6 +539,7 @@ program
         blue: parse(opts.blue),
         rededge: parse(opts.rededge),
         swir: parse(opts.swir),
+        swir2: parse(opts.swir2),
         lFactor: opts.lFactor ? parseFloat(opts.lFactor) : 0.5
       });
       const width = 75;
@@ -614,7 +617,7 @@ export async function runCLI() {
   const isJson = process.argv.includes("--json");
   if (!process.argv.includes("whatsnew")) {
     try {
-      await checkForUpdates("1.6.0", { isCli: true, jsonMode: isJson });
+      await checkForUpdates("1.7.0", { isCli: true, jsonMode: isJson });
     } catch {
       // Non-blocking
     }

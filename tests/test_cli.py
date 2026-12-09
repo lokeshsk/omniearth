@@ -1021,5 +1021,125 @@ def test_cli_update_check_exception(monkeypatch):
             main()
 
 
+def test_cli_dry_run_clip_mosaic_raster_compute_and_process(capsys, tmp_path, monkeypatch):
+    import json
+    import numpy as np
+    import rasterio
+    from rasterio.transform import from_origin
+    from omniearth.models import Asset, SearchResult, SearchResults
+
+    client = OmniEarth()
+    res1 = SearchResult(
+        id="S2_A", collection="sentinel-2-l2a", category=Category.OPTICAL, provider="aws",
+        assets={"visual": Asset(key="visual", href="https://example.com/a.tif", size_bytes=1024 * 1024)},
+    )
+    res2 = SearchResult(
+        id="S2_B", collection="sentinel-2-l2a", category=Category.OPTICAL, provider="aws",
+        assets={"visual": Asset(key="visual", href="https://example.com/b.tif", size_bytes=2048 * 1024)},
+    )
+
+    # 1. search --dry-run
+    with patch("sys.argv", ["omniearth", "search", "-c", "optical", "--bbox", "78", "20", "78.1", "20.1", "--dry-run"]):
+        with patch("omniearth.cli.OmniEarth", return_value=client):
+            with patch.object(client, "search", return_value=SearchResults([res1])):
+                main()
+    assert "[Dry Run]" in capsys.readouterr().out
+
+    # 2. download --dry-run
+    with patch("sys.argv", ["omniearth", "download", "-c", "optical", "--bbox", "78", "20", "78.1", "20.1", "--dry-run"]):
+        with patch("omniearth.cli.OmniEarth", return_value=client):
+            with patch.object(client, "search", return_value=SearchResults([res1])):
+                main()
+    assert "[Dry Run]" in capsys.readouterr().out
+
+    # 3. download --clip error without bbox/geojson
+    with patch("sys.argv", ["omniearth", "download", "-c", "optical", "--id", "S2_A", "--clip"]):
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 1
+
+    # 4. download --clip --mosaic --cog happy path
+    tif_a = tmp_path / "a.tif"
+    tif_b = tmp_path / "b.tif"
+    for p, x0 in ((tif_a, 78.0), (tif_b, 78.1)):
+        with rasterio.open(
+            p, "w", driver="GTiff", height=8, width=8, count=1, dtype="float32",
+            crs="EPSG:4326", transform=from_origin(x0, 20.1, 0.01, 0.01)
+        ) as dst:
+            dst.write(np.full((1, 8, 8), 0.5, dtype="float32"))
+
+    mosaic_out = str(tmp_path / "m.tif")
+    with patch("sys.argv", [
+        "omniearth", "download", "-c", "optical", "--bbox", "78", "20", "78.2", "20.1",
+        "--limit", "2", "--clip", "--cog", "--mosaic", mosaic_out, "--outdir", str(tmp_path)
+    ]):
+        with patch("omniearth.cli.OmniEarth", return_value=client):
+            with patch.object(client, "search", return_value=SearchResults([res1, res2])):
+                with patch.object(client, "download_many", return_value=mosaic_out):
+                    main()
+    assert "Successfully mosaicked" in capsys.readouterr().out
+
+    # 5. compute in raster mode (--scene-dir and --nir-file/--red-file)
+    scene_dir = tmp_path / "scene"
+    scene_dir.mkdir()
+    nir_p = scene_dir / "B08.tif"
+    red_p = scene_dir / "B04.tif"
+    with rasterio.open(nir_p, "w", driver="GTiff", height=6, width=6, count=1, dtype="float32", crs="EPSG:4326", transform=from_origin(78.0, 20.1, 0.01, 0.01)) as d:
+        d.write(np.full((1, 6, 6), 0.8, dtype="float32"))
+    with rasterio.open(red_p, "w", driver="GTiff", height=6, width=6, count=1, dtype="float32", crs="EPSG:4326", transform=from_origin(78.0, 20.1, 0.01, 0.01)) as d:
+        d.write(np.full((1, 6, 6), 0.2, dtype="float32"))
+
+    with patch("sys.argv", ["omniearth", "compute", "--index", "kndvi", "--scene-dir", str(scene_dir)]):
+        main()
+    assert "Computed KNDVI GeoTIFF" in capsys.readouterr().out
+
+    with patch("sys.argv", [
+        "omniearth", "compute", "--index", "ndvi", "--nir-file", str(nir_p),
+        "--red-file", str(red_p), "--outpath", str(tmp_path / "out_ndvi.tif"), "--cog"
+    ]):
+        main()
+    assert "Computed NDVI GeoTIFF" in capsys.readouterr().out
+
+    # 6. process subcommand across all 10 operations + error path
+    scl_p = tmp_path / "scl.tif"
+    with rasterio.open(scl_p, "w", driver="GTiff", height=6, width=6, count=1, dtype="uint8", crs="EPSG:4326", transform=from_origin(78.0, 20.1, 0.01, 0.01)) as d:
+        d.write(np.full((1, 6, 6), 4, dtype="uint8"))
+
+    ops = [
+        ["--op", "clip", "-i", str(nir_p), "--bbox", "78.01", "20.05", "78.05", "20.09", "-o", str(tmp_path / "p_clip.tif")],
+        ["--op", "mosaic", "-i", str(tif_a), str(tif_b), "-o", str(tmp_path / "p_mos.tif")],
+        ["--op", "reproject", "-i", str(nir_p), "--crs", "EPSG:32644", "-o", str(tmp_path / "p_rep.tif")],
+        ["--op", "align", "-i", str(tif_a), str(tif_b), "-o", str(tmp_path / "p_aln.tif")],
+        ["--op", "mask-clouds", "-i", str(nir_p), "--mask", str(scl_p), "-o", str(tmp_path / "p_msk.tif")],
+        ["--op", "composite", "-i", str(nir_p), str(red_p), "-o", str(tmp_path / "p_cmp.tif")],
+        ["--op", "dnbr", "-i", str(nir_p), str(red_p), "-o", str(tmp_path / "p_dnbr.tif")],
+        ["--op", "zonal-stats", "-i", str(nir_p), "--bbox", "78.01", "20.05", "78.05", "20.09"],
+        ["--op", "sample", "-i", str(nir_p), "--points", "78.02,20.07;78.03,20.08"],
+        ["--op", "preview", "-i", str(nir_p), "-o", str(tmp_path / "p_prev.png")],
+    ]
+    for op_args in ops:
+        with patch("sys.argv", ["omniearth", "process", *op_args]):
+            main()
+    capsys.readouterr()
+
+    for bad_op in (
+        ["--op", "clip"],
+        ["--op", "mosaic"],
+        ["--op", "reproject"],
+        ["--op", "align"],
+        ["--op", "mask-clouds"],
+        ["--op", "composite"],
+        ["--op", "dnbr"],
+        ["--op", "zonal-stats"],
+        ["--op", "sample"],
+        ["--op", "preview"],
+    ):
+        with patch("sys.argv", ["omniearth", "process", *bad_op]):
+            with pytest.raises(SystemExit) as exc:
+                main()
+            assert exc.value.code == 1
+
+
+
 
 

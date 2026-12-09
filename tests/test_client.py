@@ -617,6 +617,104 @@ def test_client_init_update_check_exception(monkeypatch):
     assert client is not None
 
 
+def test_client_estimate_download_size_clip_mosaic_and_processing(tmp_path, monkeypatch):
+    import numpy as np
+    import rasterio
+    from rasterio.transform import from_origin
+    from omniearth.models import Asset, SearchResult
+
+    client = OmniEarth()
+    r1 = SearchResult(
+        id="S2_SZ1",
+        collection="sentinel-2-l2a",
+        category=Category.OPTICAL,
+        provider="aws",
+        assets={"visual": Asset(key="visual", href="https://example.com/1.tif", size_bytes=2048)},
+    )
+    r2 = SearchResult(
+        id="S2_SZ2",
+        collection="sentinel-2-l2a",
+        category=Category.OPTICAL,
+        provider="aws",
+        assets={"visual": Asset(key="visual", href="https://example.com/2.tif")},
+    )
+    r3 = SearchResult(
+        id="S2_SZ3",
+        collection="sentinel-2-l2a",
+        category=Category.OPTICAL,
+        provider="aws",
+        assets={"visual": Asset(key="visual", href="https://example.com/fail.tif")},
+    )
+
+    def fake_head(url, **kwargs):
+        if "2.tif" in url:
+            return MagicMock(headers={"Content-Length": "4096"})
+        raise RuntimeError("head failed")
+
+    monkeypatch.setattr("requests.head", fake_head)
+    est = client.estimate_download_size([r1, r2, r3], asset_key="visual")
+    assert est["count"] == 3
+    assert est["total_bytes"] == 6144
+    assert est["unknown_count"] == 1
+
+    # Write real local GeoTIFFs for clip fallback & mosaic tests
+    tif1 = tmp_path / "t1.tif"
+    tif2 = tmp_path / "t2.tif"
+    for p, x0 in ((tif1, 78.0), (tif2, 78.1)):
+        with rasterio.open(
+            p, "w", driver="GTiff", height=10, width=10, count=1, dtype="float32",
+            crs="EPSG:4326", transform=from_origin(x0, 20.1, 0.01, 0.01)
+        ) as dst:
+            dst.write(np.full((1, 10, 10), 0.5, dtype="float32"))
+
+    with monkeypatch.context() as mp:
+        # Remote clip success
+        mp.setattr("omniearth.processors.clip_raster_to_aoi", lambda source, aoi, output_path, cog=False: str(tif1))
+        out_remote = client.download(r1, asset_key="visual", outdir=str(tmp_path), clip_aoi=[78.0, 20.0, 78.1, 20.1], cog=True)
+        assert out_remote == str(tif1)
+
+        # Remote clip failure falls back to normal download + local clip
+        def clip_remote_fail_local_ok(source, aoi, output_path, cog=False):
+            if str(source).startswith("http"):
+                raise RuntimeError("remote blocked")
+            return str(tif1)
+
+        mp.setattr("omniearth.processors.clip_raster_to_aoi", clip_remote_fail_local_ok)
+        with patch.object(client._providers[Category.OPTICAL], "download", return_value=str(tif1)):
+            out_fallback = client.download(r1, asset_key="visual", outdir=str(tmp_path), clip_aoi=[78.0, 20.0, 78.1, 20.1])
+            assert out_fallback == str(tif1)
+
+    # download_many with clip_aoi + mosaic_path + cog
+    with patch.object(client, "download", side_effect=[str(tif1), str(tif2)]):
+        m_out = client.download_many(
+            [r1, r2], outdir=str(tmp_path), clip_aoi=[78.0, 20.0, 78.2, 20.1],
+            mosaic_path=str(tmp_path / "m.tif"), cog=True
+        )
+        assert os.path.exists(m_out)
+
+    # Client processing wrappers (exercising real rasterio processors)
+    clipped = client.clip_raster(str(tif1), [78.01, 20.01, 78.08, 20.08], str(tmp_path / "c.tif"))
+    assert os.path.exists(clipped)
+    assert os.path.exists(client.mosaic_rasters([str(tif1), str(tif2)], str(tmp_path / "m2.tif")))
+    assert os.path.exists(client.reproject_raster(str(tif1), str(tmp_path / "rep.tif"), dst_crs="EPSG:32644"))
+    assert os.path.exists(client.align_stack([str(tif1), str(tif2)], str(tmp_path / "st.tif")))
+
+    mask_tif = tmp_path / "scl.tif"
+    with rasterio.open(
+        mask_tif, "w", driver="GTiff", height=10, width=10, count=1, dtype="uint8",
+        crs="EPSG:4326", transform=from_origin(78.0, 20.1, 0.01, 0.01)
+    ) as dst:
+        dst.write(np.full((1, 10, 10), 4, dtype="uint8"))
+
+    assert client.mask_clouds(str(tif1), str(mask_tif), str(tmp_path / "mk.tif"))["valid_pixel_pct"] == 100.0
+    assert os.path.exists(client.temporal_composite([str(tif1), str(tif1)], str(tmp_path / "tc.tif")))
+    assert os.path.exists(client.compute_raster_index("ndvi", {"nir": str(tif1), "red": str(tif1)}, str(tmp_path / "ni.tif")))
+    assert len(client.zonal_stats(str(tif1), [78.01, 20.01, 78.08, 20.08])) == 1
+    assert len(client.sample_points(str(tif1), [(78.05, 20.05)])) == 1
+    assert os.path.exists(client.preview_raster(str(tif1), str(tmp_path / "prev.png")))
+
+
+
 
 
 

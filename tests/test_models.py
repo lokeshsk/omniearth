@@ -692,6 +692,38 @@ def test_search_result_to_xarray(monkeypatch, tmp_path):
     assert captured["masked"] is False
 
 
+def test_search_results_export_parquet(monkeypatch, tmp_path):
+    from pathlib import Path
+    import geopandas as gpd
+
+    res = SearchResult(
+        id="s2_pq",
+        collection="sentinel-2-l2a",
+        category=Category.OPTICAL,
+        provider="aws",
+        bbox=[78.0, 20.0, 78.1, 20.1],
+        assets={"visual": Asset(key="visual", href="https://example.com/v.tif")},
+    )
+    results = SearchResults([res])
+    pq_path = tmp_path / "out.parquet"
+
+    def fake_to_parquet(self, path, *args, **kwargs):
+        Path(path).write_bytes(b"PAR1")
+
+    monkeypatch.setattr(gpd.GeoDataFrame, "to_parquet", fake_to_parquet, raising=False)
+    exported = results.export(pq_path)
+    assert exported.endswith("out.parquet")
+    assert pq_path.read_bytes() == b"PAR1"
+
+    def missing_pyarrow(self, path, *args, **kwargs):
+        raise ImportError("Unable to find a usable engine; pyarrow missing")
+
+    monkeypatch.setattr(gpd.GeoDataFrame, "to_parquet", missing_pyarrow, raising=False)
+    with pytest.raises(ImportError, match="pyarrow"):
+        results.export_parquet(tmp_path / "fail.parquet")
+
+
+
 
 
 

@@ -6,7 +6,8 @@ The primary interface for searching and downloading multi-modal Earth data.
 
 import os
 import concurrent.futures
-from typing import List, Optional, Union, Dict, Any
+from pathlib import Path
+from typing import List, Optional, Union, Dict, Any, Sequence, Tuple
 from omniearth.models import AOI, SearchResult, SearchResults, Category, FilterOptions
 from omniearth.config import config
 from omniearth.providers.base import BaseProvider
@@ -283,6 +284,63 @@ class OmniEarth:
             item = self._cdse_provider.get_item(clean_id)
         return item
 
+    def estimate_download_size(
+        self,
+        results: Union[SearchResult, Sequence[SearchResult]],
+        asset_key: Optional[str] = None,
+        timeout: float = 5.0,
+    ) -> Dict[str, Any]:
+        """
+        Estimate total download size (bytes and MB) for one or more SearchResult items
+        using asset metadata or lightweight HTTP HEAD Content-Length probes.
+        """
+        import requests
+
+        items_list = [results] if isinstance(results, SearchResult) else list(results)
+        entries = []
+        total_bytes = 0
+        unknown_count = 0
+
+        for r in items_list:
+            resolved = r.resolve_asset_key(asset_key) if asset_key else None
+            url = r.get_download_url(preferred_key=resolved or "data")
+            size_b: Optional[int] = None
+            target_asset = r.assets.get(resolved) if resolved and resolved in r.assets else (
+                next(iter(r.assets.values()), None)
+            )
+            if target_asset and target_asset.size_bytes is not None:
+                size_b = int(target_asset.size_bytes)
+            elif url and url.startswith(("http://", "https://")):
+                try:
+                    resp = requests.head(url, allow_redirects=True, timeout=timeout)
+                    cl = resp.headers.get("Content-Length") or resp.headers.get("content-length")
+                    if cl and str(cl).isdigit():
+                        size_b = int(cl)
+                except Exception:
+                    size_b = None
+
+            if size_b is not None:
+                total_bytes += size_b
+            else:
+                unknown_count += 1
+
+            entries.append({
+                "id": r.id,
+                "category": r.category.value,
+                "asset": resolved or (target_asset.key if target_asset else None),
+                "url": url,
+                "size_bytes": size_b,
+                "size_mb": round(size_b / (1024.0 * 1024.0), 3) if size_b is not None else None,
+            })
+
+        return {
+            "count": len(entries),
+            "total_bytes": total_bytes,
+            "total_mb": round(total_bytes / (1024.0 * 1024.0), 3),
+            "unknown_count": unknown_count,
+            "items": entries,
+        }
+
     def download(
         self,
         result: SearchResult,
@@ -297,10 +355,13 @@ class OmniEarth:
         composite: Optional[str] = None,
         folder: bool = False,
         zip: bool = False,
+        clip_aoi: Optional[Any] = None,
+        cog: bool = False,
         **kwargs
     ) -> str:
         """
         Downloads a search result asset to local storage with multipart and resumable support.
+        Supports optional windowed AOI clipping (clip_aoi) and Cloud-Optimized GeoTIFF overviews (cog).
         """
         base_outdir = outdir or config.default_outdir
         target_outdir = os.path.join(base_outdir, result.id) if (folder or zip) else base_outdir
@@ -308,11 +369,23 @@ class OmniEarth:
 
         resolved_key = result.resolve_asset_key(asset_key) if asset_key else None
 
-        if (
+        is_cdse_dl = (
             result.provider == "cdse"
             or format in ("safe", "raw", "node", "band")
             or (bands is not None and result.provider == "cdse")
-        ):
+        )
+
+        if clip_aoi is not None and not is_cdse_dl and not composite:
+            from omniearth.processors import clip_raster_to_aoi
+            asset_url = result.get_download_url(preferred_key=resolved_key or "data")
+            clip_target = os.path.join(target_outdir, f"{result.id}_{resolved_key or 'clipped'}.tif")
+            if asset_url and asset_url.startswith(("http://", "https://", "s3://")):
+                try:
+                    return clip_raster_to_aoi(asset_url, clip_aoi, clip_target, cog=cog)
+                except Exception:
+                    pass
+
+        if is_cdse_dl:
             downloaded = self._cdse_provider.download(
                 result=result,
                 asset_key=resolved_key,
@@ -338,11 +411,17 @@ class OmniEarth:
                 max_workers=max_workers
             )
 
+        if clip_aoi is not None and isinstance(downloaded, str) and downloaded.lower().endswith((".tif", ".tiff", ".jp2")):
+            from omniearth.processors import clip_raster_to_aoi
+            clip_out = str(Path(downloaded).with_name(f"{Path(downloaded).stem}_clipped.tif"))
+            downloaded = clip_raster_to_aoi(downloaded, clip_aoi, clip_out, cog=cog)
+
         if composite:
             from omniearth.processors import create_composite_from_downloaded
             comp_path = create_composite_from_downloaded(
                 directory_or_files=downloaded,
-                composite_type=composite
+                composite_type=composite,
+                cog=cog
             )
             if comp_path:
                 return comp_path
@@ -504,17 +583,28 @@ class OmniEarth:
         bands: Optional[Union[str, List[str]]] = None,
         verify_checksum: bool = False,
         composite: Optional[str] = None,
+        clip_aoi: Optional[Any] = None,
+        mosaic_path: Optional[str] = None,
+        cog: bool = False,
         **kwargs
-    ) -> List[str]:
+    ) -> Union[List[str], str]:
         """
         Downloads assets for multiple search results concurrently across worker threads.
-        Returns list of downloaded absolute file paths.
+        Optionally clips each to clip_aoi or mosaics them into mosaic_path.
         """
         if not results:
             return []
 
         paths: List[Optional[str]] = [None] * len(results)
-        has_extra = bool(format is not None or bands is not None or verify_checksum or composite is not None or kwargs)
+        has_extra = bool(
+            format is not None
+            or bands is not None
+            or verify_checksum
+            or composite is not None
+            or clip_aoi is not None
+            or cog
+            or kwargs
+        )
         extra = {}
         if format is not None:
             extra["format"] = format
@@ -524,6 +614,10 @@ class OmniEarth:
             extra["verify_checksum"] = verify_checksum
         if composite is not None:
             extra["composite"] = composite
+        if clip_aoi is not None:
+            extra["clip_aoi"] = clip_aoi
+        if cog:
+            extra["cog"] = cog
         extra.update(kwargs)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(results))) as executor:
@@ -557,7 +651,12 @@ class OmniEarth:
             for future in concurrent.futures.as_completed(future_to_idx):
                 idx = future_to_idx[future]
                 paths[idx] = future.result()
-        return [p for p in paths if p is not None]
+
+        resolved_paths = [p for p in paths if p is not None]
+        if mosaic_path and resolved_paths:
+            from omniearth.processors import mosaic_rasters
+            return mosaic_rasters(resolved_paths, mosaic_path, cog=cog)
+        return resolved_paths
 
     # Convenience shortcuts
     def get_weather(self, bbox: List[float], start_date: Optional[str] = None, end_date: Optional[str] = None, variables: Optional[List[str]] = None) -> Optional[SearchResult]:
@@ -731,26 +830,20 @@ class OmniEarth:
     def compute_index(
         self,
         index: str,
-        nir: Any,
+        nir: Optional[Any] = None,
         red: Optional[Any] = None,
         green: Optional[Any] = None,
         blue: Optional[Any] = None,
         rededge: Optional[Any] = None,
         swir: Optional[Any] = None,
         l_factor: float = 0.5,
-        outpath: Optional[str] = None
+        outpath: Optional[str] = None,
+        swir2: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
-        Computes standard remote sensing radiometric & biophysical indices:
-        - ndvi: (nir - red) / (nir + red)
-        - ndwi: (green - nir) / (green + nir)
-        - ndre: (nir - rededge) / (nir + rededge)
-        - evi:  2.5 * (nir - red) / (nir + 6*red - 7.5*blue + 1)
-        - nbr:  (nir - swir) / (nir + swir)
-        - savi: (1 + L) * (nir - red) / (nir + red + L)
-        - msavi: 0.5 * (2*nir + 1 - sqrt((2*nir + 1)^2 - 8*(nir - red)))
-        - bsi:  ((swir + red) - (nir + blue)) / ((swir + red) + (nir + blue))
-        - mndwi: (green - swir) / (green + swir)
+        Computes remote sensing radiometric & biophysical indices across all supported
+        domains (NDVI, kNDVI, RVI, DVI, EVI, SAVI, MSAVI, OSAVI, NDRE, NDPI, NIRv, GEMI,
+        NDWI, MNDWI, AWEI, NDSI, NDBI, BSI, NBR, BAI, clay_ratio, iron_oxide, ferrous).
         """
         return compute_spectral_index(
             index=index,
@@ -761,7 +854,143 @@ class OmniEarth:
             rededge=rededge,
             swir=swir,
             l_factor=l_factor,
-            outpath=outpath
+            outpath=outpath,
+            swir2=swir2,
+        )
+
+    def clip_raster(self, source: str, aoi: Any, output_path: str, cog: bool = False) -> str:
+        """Clip a local raster or remote COG URL to an AOI polygon/bbox."""
+        from omniearth.processors import clip_raster_to_aoi
+        return clip_raster_to_aoi(source=source, aoi=aoi, output_path=output_path, cog=cog)
+
+    def mosaic_rasters(self, input_paths: Sequence[str], output_path: str, cog: bool = False) -> str:
+        """Merge multiple raster tiles into a single mosaic GeoTIFF/COG."""
+        from omniearth.processors import mosaic_rasters
+        return mosaic_rasters(input_paths=input_paths, output_path=output_path, cog=cog)
+
+    def reproject_raster(
+        self,
+        input_path: str,
+        output_path: str,
+        dst_crs: str = "EPSG:4326",
+        resolution: Optional[Union[float, Tuple[float, float]]] = None,
+        resampling: str = "bilinear",
+        cog: bool = False,
+    ) -> str:
+        """Reproject and optionally resample a raster to dst_crs and target resolution."""
+        from omniearth.processors import reproject_and_resample
+        return reproject_and_resample(
+            input_path=input_path,
+            output_path=output_path,
+            dst_crs=dst_crs,
+            resolution=resolution,
+            resampling=resampling,
+            cog=cog,
+        )
+
+    def align_stack(
+        self,
+        input_paths: Sequence[str],
+        output_path: str,
+        reference_path: Optional[str] = None,
+        resampling: str = "bilinear",
+        cog: bool = False,
+    ) -> str:
+        """Align multi-modal rasters onto one reference pixel grid into a stacked GeoTIFF/COG."""
+        from omniearth.processors import align_stack
+        return align_stack(
+            input_paths=input_paths,
+            output_path=output_path,
+            reference_path=reference_path,
+            resampling=resampling,
+            cog=cog,
+        )
+
+    def mask_clouds(
+        self,
+        raster_path: str,
+        mask_path: str,
+        output_path: str,
+        sensor: str = "s2_scl",
+        invalid_values: Optional[Sequence[int]] = None,
+        cog: bool = False,
+    ) -> Dict[str, Any]:
+        """Apply Sentinel-2 SCL or Landsat QA_PIXEL quality masking to a raster."""
+        from omniearth.processors import apply_quality_mask
+        return apply_quality_mask(
+            raster_path=raster_path,
+            mask_path=mask_path,
+            output_path=output_path,
+            sensor=sensor,
+            invalid_values=invalid_values,
+            cog=cog,
+        )
+
+    def temporal_composite(
+        self,
+        raster_paths: Sequence[str],
+        output_path: str,
+        nodata: Optional[float] = None,
+        cog: bool = False,
+    ) -> str:
+        """Create a cloud-free NaN-safe temporal median composite across multiple dates."""
+        from omniearth.processors import temporal_median_composite
+        return temporal_median_composite(
+            raster_paths=raster_paths,
+            output_path=output_path,
+            nodata=nodata,
+            cog=cog,
+        )
+
+    def compute_raster_index(
+        self,
+        index: str,
+        band_paths: Dict[str, str],
+        output_path: str,
+        l_factor: float = 0.5,
+        scale: float = 1.0,
+        cog: bool = False,
+    ) -> str:
+        """Compute any spectral index on GeoTIFF band rasters and export a float32 GeoTIFF/COG."""
+        from omniearth.processors import calculate_index_raster
+        return calculate_index_raster(
+            index_name=index,
+            band_paths=band_paths,
+            output_path=output_path,
+            l_factor=l_factor,
+            scale=scale,
+            cog=cog,
+        )
+
+    def zonal_stats(self, raster_path: str, aoi: Any, band: int = 1) -> List[Dict[str, Any]]:
+        """Compute polygon zonal statistics (min/max/mean/median/std/sum) over a raster."""
+        from omniearth.processors import compute_zonal_stats
+        return compute_zonal_stats(raster_path=raster_path, aoi=aoi, band=band)
+
+    def sample_points(
+        self,
+        raster_path: str,
+        points: Sequence[Tuple[float, float]],
+        band: int = 1,
+    ) -> List[Dict[str, Any]]:
+        """Extract raster values at WGS84 (lon, lat) coordinates."""
+        from omniearth.processors import sample_raster_points
+        return sample_raster_points(raster_path=raster_path, points=points, band=band)
+
+    def preview_raster(
+        self,
+        raster_path: str,
+        output_path: str,
+        bands: Optional[Tuple[int, int, int]] = None,
+        max_size: int = 512,
+    ) -> str:
+        """Render a quicklook RGB/grayscale PNG thumbnail from any GeoTIFF/COG."""
+        from omniearth.processors import create_quicklook_png
+        return create_quicklook_png(
+            raster_path=raster_path,
+            output_path=output_path,
+            bands=bands,
+            max_size=max_size,
         )
 
     def get_time_series(
